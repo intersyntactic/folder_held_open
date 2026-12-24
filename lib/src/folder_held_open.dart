@@ -24,6 +24,8 @@ enum OpenedKind { folder, regularFile, other }
 typedef FileIdentity = ({int device, int inode});
 
 /// Whether this system is one this package knows the kernel calls of.
+/// Whether its kernel really confines is checked by the first
+/// [OpenFolder.at].
 bool get kernelCallsKnownHere => _flagsHere != null;
 
 /// One name in a folder: never empty, `.` or `..`, and with no `/`, NUL or
@@ -101,26 +103,46 @@ final class UnderANameNoPathHolds extends WhereBeneath {
 /// the kernel, which follows links but refuses any step above the folder, so
 /// no link swapped in between a check and an open can lead out.
 final class OpenFolder {
-  OpenFolder._(this._descriptor);
+  OpenFolder._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
-  /// The folder [folder], following links on the way to it.
+  /// The folder [folder], following links on the way to it. The first in
+  /// an isolate also checks that the kernel refuses a `..` beneath it: it
+  /// throws [UnsupportedError] when the kernel opens it, since nothing
+  /// beneath would be confined, and a [FileSystemException] when the check
+  /// itself fails another way.
   factory OpenFolder.at(Directory folder) {
     final absolute = folder.absolute.path;
-    return OpenFolder._(
-      _withNative(absolute, (p) {
-        final fd = _openat(
-          _atCurrentFolder,
-          p,
-          _flags.directory | _flags.closeOnExec,
-          0,
-        );
-        final errno = _errnoAfter(fd);
-        return fd >= 0 ? fd : _throw(errno, 'open', absolute);
-      }),
-    );
+    final fd = _withNative(absolute, (p) {
+      final fd = _openat(
+        _atCurrentFolder,
+        p,
+        _flags.directory | _flags.closeOnExec,
+        0,
+      );
+      final errno = _errnoAfter(fd);
+      return fd >= 0 ? fd : _throw(errno, 'open', absolute);
+    });
+    if (!_confinementSeen) {
+      switch (_stepAbove(fd)) {
+        case _Refused():
+          _confinementSeen = true;
+        case _Opened():
+          _closeNative(fd);
+          throw UnsupportedError(
+            'the kernel opened .. beneath $absolute: nothing opened beneath '
+            'a folder would stay in it',
+          );
+        case _Failed(:final errno):
+          _closeNative(fd);
+          _throw(errno, 'open', '$absolute/..');
+      }
+    }
+    return OpenFolder._(fd);
   }
 
-  final int _descriptor;
+  final _HeldDescriptor _held;
+
+  int get _descriptor => _held.number;
 
   /// [path] beneath this folder, links followed, as a folder; the empty path
   /// is this folder again.
@@ -223,20 +245,44 @@ final class OpenFolder {
     }),
   );
 
-  /// Where [file] really is, seen from this folder, links resolved.
+  /// Where [file] is now, seen from this folder: the name the kernel keeps
+  /// for its open, links resolved, if that name beneath this folder still
+  /// opens to the same file. A rename, a removal or a hard link since can
+  /// leave the kernel's name stale (Linux puts " (deleted)" after a removed
+  /// one), so a name that leads elsewhere, or nowhere, is [NotBeneath]. On
+  /// macOS, which has no `O_PATH`, a file this process cannot read is
+  /// [NotBeneath] too.
   WhereBeneath whereBeneath(OpenFile file) {
-    final folder = '${_realPath(_descriptor)}/';
+    final String folder;
     final String real;
     try {
+      final held = _realPath(_descriptor);
+      folder = held.endsWith('/') ? held : '$held/';
       real = _realPath(file._descriptor);
     } on FormatException {
       return const UnderANameNoPathHolds();
+    } on PathNotFoundException {
+      // Darwin's answer for an open whose name was removed.
+      return const NotBeneath();
     }
     if (!real.startsWith(folder)) return const NotBeneath();
-    return switch (RelativePath.parse(real.substring(folder.length))) {
-      final path? => Beneath(path),
-      null => const UnderANameNoPathHolds(),
-    };
+    final path = RelativePath.parse(real.substring(folder.length));
+    if (path == null) return const UnderANameNoPathHolds();
+    final int again;
+    try {
+      again = _openBeneath(path, _flags.identifyOnly);
+    } on LeavesTheFolder {
+      return const NotBeneath();
+    } on FileSystemException {
+      return const NotBeneath();
+    }
+    try {
+      return _statOf(again).identity == _statOf(file._descriptor).identity
+          ? Beneath(path)
+          : const NotBeneath();
+    } finally {
+      _closeNative(again);
+    }
   }
 
   /// This folder's group.
@@ -246,7 +292,9 @@ final class OpenFolder {
 
   void setGroup(int group) => _setGroup(_descriptor, group);
 
-  void close() => _close(_descriptor);
+  /// Closes the folder; any use of it after, a second close included, is a
+  /// [StateError].
+  void close() => _held.close();
 
   int _openBeneath(RelativePath path, int flags) =>
       _withNative(path.value.isEmpty ? '.' : path.value, (p) {
@@ -277,9 +325,11 @@ final class OpenFolder {
 
 /// A file this process holds open.
 final class OpenFile {
-  OpenFile._(this._descriptor);
+  OpenFile._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
-  final int _descriptor;
+  final _HeldDescriptor _held;
+
+  int get _descriptor => _held.number;
 
   /// What this is, its permission bits, its group, and which file it is:
   /// two opens with the same [FileIdentity] are the same file.
@@ -346,7 +396,25 @@ final class OpenFile {
 
   void setGroup(int group) => _setGroup(_descriptor, group);
 
-  void close() => _close(_descriptor);
+  /// Closes the file; any use of it after, a second close included, is a
+  /// [StateError].
+  void close() => _held.close();
+}
+
+/// A descriptor number until it is closed. The kernel gives a closed
+/// number to the next open, so a use after close would reach that file.
+final class _HeldDescriptor {
+  _HeldDescriptor(this._number);
+
+  int? _number;
+
+  int get number => _number ?? (throw StateError('used after it was closed'));
+
+  void close() {
+    final closing = number;
+    _number = null;
+    _closeNative(closing);
+  }
 }
 
 const _readOnly = 0;
@@ -371,13 +439,59 @@ typedef _Flags = ({
   int leavesTheFolder,
   int tryAgain,
   int atCurrentFolder,
+  int identifyOnly,
 });
 
-_Flags get _flags =>
-    _flagsHere ??
-    (throw UnsupportedError(
-      'is_folder_held_open does not run on ${ffi.Abi.current()}',
-    ));
+_Flags get _flags {
+  // Looked up before any call whose errno is read, as every call reads
+  // these flags first: the lookup itself may set errno.
+  final _ = _errno;
+  return _flagsHere ??
+      (throw UnsupportedError(
+        'is_folder_held_open does not run on ${ffi.Abi.current()}',
+      ));
+}
+
+/// Whether the kernel has refused a `..` beneath a folder in this isolate.
+var _confinementSeen = false;
+
+/// What the kernel did with a `..` opened beneath a folder.
+sealed class _StepAbove {
+  const _StepAbove();
+}
+
+/// Refused as leaving the folder, as it must for an open beneath a folder
+/// to be confined.
+final class _Refused extends _StepAbove {
+  const _Refused();
+}
+
+/// Opened: a macOS older than `O_RESOLVE_BENEATH` ignores the flag.
+final class _Opened extends _StepAbove {
+  const _Opened();
+}
+
+/// Failed for another reason, such as no descriptors left or no `openat2`.
+final class _Failed extends _StepAbove {
+  const _Failed(this.errno);
+
+  final int errno;
+}
+
+_StepAbove _stepAbove(int folder) {
+  for (var attempt = 0; ; attempt++) {
+    final (:fd, :errno) = _withNative(
+      '..',
+      (p) => _openUnder(folder, p, _flags.directory | _flags.closeOnExec),
+    );
+    if (fd >= 0) {
+      _closeNative(fd);
+      return const _Opened();
+    }
+    if (errno == _flags.tryAgain && attempt < 8) continue;
+    return errno == _flags.leavesTheFolder ? const _Refused() : _Failed(errno);
+  }
+}
 
 /// From each system's headers; null on a system this package does not know.
 final _Flags? _flagsHere = switch (ffi.Abi.current()) {
@@ -394,6 +508,8 @@ final _Flags? _flagsHere = switch (ffi.Abi.current()) {
     leavesTheFolder: 107, // ENOTCAPABLE
     tryAgain: 35,
     atCurrentFolder: -2,
+    // No O_PATH: an open to identify a file needs read permission.
+    identifyOnly: 0x4, // O_RDONLY | O_NONBLOCK
   ),
   _ => null,
 };
@@ -409,6 +525,7 @@ _Flags _linux({required int directory, required int noFollow}) => (
   leavesTheFolder: 18, // EXDEV
   tryAgain: 11,
   atCurrentFolder: -100,
+  identifyOnly: 0x200000, // O_PATH
 );
 
 final int _atCurrentFolder = _flags.atCurrentFolder;
@@ -707,8 +824,6 @@ void _setGroup(int descriptor, int group) {
   final errno = _errnoAfter(result);
   if (result != 0) _throw(errno, 'chown', '');
 }
-
-void _close(int descriptor) => _closeNative(descriptor);
 
 T _withNative<T>(String text, T Function(ffi.Pointer<Utf8>) use) {
   final native = text.toNativeUtf8();

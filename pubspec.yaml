@@ -3,7 +3,7 @@ description: >-
   A folder held open by its descriptor, and files and folders opened,
   made, renamed and removed by name inside it, with the kernel refusing
   any path that leads above it. Linux (x64, arm64) and macOS.
-version: 0.1.0
+version: 0.1.1
 repository: https://github.com/intersyntactic/folder_held_open
 
 environment:
