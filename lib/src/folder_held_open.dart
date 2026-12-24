@@ -106,8 +106,10 @@ final class OpenFolder {
   OpenFolder._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
   /// The folder [folder], following links on the way to it. The first in
-  /// an isolate also checks that the kernel refuses a `..` beneath it, and
-  /// throws [UnsupportedError] if not: nothing beneath would be confined.
+  /// an isolate also checks that the kernel refuses a `..` beneath it: it
+  /// throws [UnsupportedError] when the kernel opens it, since nothing
+  /// beneath would be confined, and a [FileSystemException] when the check
+  /// itself fails another way.
   factory OpenFolder.at(Directory folder) {
     final absolute = folder.absolute.path;
     final fd = _withNative(absolute, (p) {
@@ -121,14 +123,19 @@ final class OpenFolder {
       return fd >= 0 ? fd : _throw(errno, 'open', absolute);
     });
     if (!_confinementSeen) {
-      if (!_refusesAStepAbove(fd)) {
-        _closeNative(fd);
-        throw UnsupportedError(
-          'the kernel opened .. beneath $absolute: nothing opened beneath a '
-          'folder would stay in it',
-        );
+      switch (_stepAbove(fd)) {
+        case _Refused():
+          _confinementSeen = true;
+        case _Opened():
+          _closeNative(fd);
+          throw UnsupportedError(
+            'the kernel opened .. beneath $absolute: nothing opened beneath '
+            'a folder would stay in it',
+          );
+        case _Failed(:final errno):
+          _closeNative(fd);
+          _throw(errno, 'open', '$absolute/..');
       }
-      _confinementSeen = true;
     }
     return OpenFolder._(fd);
   }
@@ -242,7 +249,9 @@ final class OpenFolder {
   /// for its open, links resolved, if that name beneath this folder still
   /// opens to the same file. A rename, a removal or a hard link since can
   /// leave the kernel's name stale (Linux puts " (deleted)" after a removed
-  /// one), so a name that leads elsewhere, or nowhere, is [NotBeneath].
+  /// one), so a name that leads elsewhere, or nowhere, is [NotBeneath]. On
+  /// macOS, which has no `O_PATH`, a file this process cannot read is
+  /// [NotBeneath] too.
   WhereBeneath whereBeneath(OpenFile file) {
     final String folder;
     final String real;
@@ -446,10 +455,30 @@ _Flags get _flags {
 /// Whether the kernel has refused a `..` beneath a folder in this isolate.
 var _confinementSeen = false;
 
-/// Whether the kernel refuses `..` beneath [folder], as it must for an open
-/// beneath a folder to be confined: a macOS older than `O_RESOLVE_BENEATH`
-/// ignores the flag.
-bool _refusesAStepAbove(int folder) {
+/// What the kernel did with a `..` opened beneath a folder.
+sealed class _StepAbove {
+  const _StepAbove();
+}
+
+/// Refused as leaving the folder, as it must for an open beneath a folder
+/// to be confined.
+final class _Refused extends _StepAbove {
+  const _Refused();
+}
+
+/// Opened: a macOS older than `O_RESOLVE_BENEATH` ignores the flag.
+final class _Opened extends _StepAbove {
+  const _Opened();
+}
+
+/// Failed for another reason, such as no descriptors left or no `openat2`.
+final class _Failed extends _StepAbove {
+  const _Failed(this.errno);
+
+  final int errno;
+}
+
+_StepAbove _stepAbove(int folder) {
   for (var attempt = 0; ; attempt++) {
     final (:fd, :errno) = _withNative(
       '..',
@@ -457,10 +486,10 @@ bool _refusesAStepAbove(int folder) {
     );
     if (fd >= 0) {
       _closeNative(fd);
-      return false;
+      return const _Opened();
     }
     if (errno == _flags.tryAgain && attempt < 8) continue;
-    return errno == _flags.leavesTheFolder;
+    return errno == _flags.leavesTheFolder ? const _Refused() : _Failed(errno);
   }
 }
 
