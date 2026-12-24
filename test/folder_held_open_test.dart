@@ -203,6 +203,53 @@ void main() {
     });
   });
 
+  group('closed', () {
+    test('a file: any use after, a second close included, is a StateError', () {
+      final file = folder.createFileHere(name('f'), 0x180);
+      file.close();
+      expect(() => file.writeAll([1]), throwsStateError);
+      expect(() => file.readUpTo(1), throwsStateError);
+      expect(file.stat, throwsStateError);
+      expect(file.close, throwsStateError);
+    });
+
+    test('a folder: the same', () {
+      final again = OpenFolder.at(held);
+      again.close();
+      expect(
+        () => again.fileHere(name('f'), forWriting: false),
+        throwsStateError,
+      );
+      expect(again.close, throwsStateError);
+    });
+  });
+
+  group('whereBeneath', () {
+    test('a file removed since it was opened is NotBeneath', () {
+      File('${held.path}/gone.txt').writeAsStringSync('x');
+      final file = folder.fileBeneath(
+        RelativePath('gone.txt'),
+        forWriting: false,
+      );
+      addTearDown(file.close);
+      File('${held.path}/gone.txt').deleteSync();
+      expect(folder.whereBeneath(file), isA<NotBeneath>());
+    });
+
+    test('a folder held at / has its files beneath it', () {
+      File('${held.path}/a.txt').writeAsStringSync('x');
+      final top = OpenFolder.at(Directory('/'));
+      addTearDown(top.close);
+      final file = folder.fileBeneath(RelativePath('a.txt'), forWriting: false);
+      addTearDown(file.close);
+      final real = held.resolveSymbolicLinksSync().substring(1);
+      expect(switch (top.whereBeneath(file)) {
+        Beneath(:final path) => path.value,
+        final other => '$other',
+      }, '$real/a.txt');
+    });
+  });
+
   group('the identity of an open file', () {
     test('is the same for two opens of one file, and a hard link to it; '
         'different for another file', () {

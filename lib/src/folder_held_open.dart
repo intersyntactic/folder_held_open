@@ -23,7 +23,8 @@ enum OpenedKind { folder, regularFile, other }
 /// The device and inode of a file: the same for every name and open of it.
 typedef FileIdentity = ({int device, int inode});
 
-/// Whether this system is one this package knows the kernel calls of.
+/// Whether this system is one this package knows the kernel calls of, and
+/// its kernel refused a step above a folder when asked to stay beneath it.
 bool get kernelCallsKnownHere => _flagsHere != null;
 
 /// One name in a folder: never empty, `.` or `..`, and with no `/`, NUL or
@@ -101,7 +102,7 @@ final class UnderANameNoPathHolds extends WhereBeneath {
 /// the kernel, which follows links but refuses any step above the folder, so
 /// no link swapped in between a check and an open can lead out.
 final class OpenFolder {
-  OpenFolder._(this._descriptor);
+  OpenFolder._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
   /// The folder [folder], following links on the way to it.
   factory OpenFolder.at(Directory folder) {
@@ -120,7 +121,9 @@ final class OpenFolder {
     );
   }
 
-  final int _descriptor;
+  final _HeldDescriptor _held;
+
+  int get _descriptor => _held.number;
 
   /// [path] beneath this folder, links followed, as a folder; the empty path
   /// is this folder again.
@@ -223,15 +226,21 @@ final class OpenFolder {
     }),
   );
 
-  /// Where [file] really is, seen from this folder, links resolved.
+  /// Where [file] really is, seen from this folder, links resolved. A file
+  /// removed since it was opened is under no name, so [NotBeneath].
   WhereBeneath whereBeneath(OpenFile file) {
-    final folder = '${_realPath(_descriptor)}/';
+    final String folder;
     final String real;
     try {
+      final held = _realPath(_descriptor);
+      folder = held.endsWith('/') ? held : '$held/';
       real = _realPath(file._descriptor);
     } on FormatException {
       return const UnderANameNoPathHolds();
     }
+    // Linux names a removed file's descriptor by its old name with
+    // " (deleted)" after it, which is no file's name now.
+    if (_statOf(file._descriptor).links == 0) return const NotBeneath();
     if (!real.startsWith(folder)) return const NotBeneath();
     return switch (RelativePath.parse(real.substring(folder.length))) {
       final path? => Beneath(path),
@@ -246,7 +255,9 @@ final class OpenFolder {
 
   void setGroup(int group) => _setGroup(_descriptor, group);
 
-  void close() => _close(_descriptor);
+  /// Closes the folder; any use of it after, a second close included, is a
+  /// [StateError].
+  void close() => _held.close();
 
   int _openBeneath(RelativePath path, int flags) =>
       _withNative(path.value.isEmpty ? '.' : path.value, (p) {
@@ -277,14 +288,16 @@ final class OpenFolder {
 
 /// A file this process holds open.
 final class OpenFile {
-  OpenFile._(this._descriptor);
+  OpenFile._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
-  final int _descriptor;
+  final _HeldDescriptor _held;
+
+  int get _descriptor => _held.number;
 
   /// What this is, its permission bits, its group, and which file it is:
   /// two opens with the same [FileIdentity] are the same file.
   ({OpenedKind kind, int mode, int group, FileIdentity identity}) stat() {
-    final (:mode, :group, :identity) = _statOf(_descriptor);
+    final (:mode, :group, :identity, links: _) = _statOf(_descriptor);
     return (
       kind: switch (mode & _typeMask) {
         _folderType => OpenedKind.folder,
@@ -346,7 +359,25 @@ final class OpenFile {
 
   void setGroup(int group) => _setGroup(_descriptor, group);
 
-  void close() => _close(_descriptor);
+  /// Closes the file; any use of it after, a second close included, is a
+  /// [StateError].
+  void close() => _held.close();
+}
+
+/// A descriptor number until it is closed. The kernel gives a closed
+/// number to the next open, so a use after close would reach that file.
+final class _HeldDescriptor {
+  _HeldDescriptor(this._number);
+
+  int? _number;
+
+  int get number => _number ?? (throw StateError('used after it was closed'));
+
+  void close() {
+    final closing = number;
+    _number = null;
+    _closeNative(closing);
+  }
 }
 
 const _readOnly = 0;
@@ -376,11 +407,50 @@ typedef _Flags = ({
 _Flags get _flags =>
     _flagsHere ??
     (throw UnsupportedError(
-      'is_folder_held_open does not run on ${ffi.Abi.current()}',
+      'is_folder_held_open does not run on ${ffi.Abi.current()}, or its '
+      'kernel opened a path above a folder it was asked to stay beneath',
     ));
 
+/// [_flagsOfThisSystem], once its kernel has refused a step above a folder:
+/// a macOS older than `O_RESOLVE_BENEATH` ignores the flag, and nothing
+/// opened beneath a folder would be confined.
+final _Flags? _flagsHere = _whenConfining(_flagsOfThisSystem);
+
+_Flags? _whenConfining(_Flags? flags) {
+  if (flags == null) return null;
+  // Looked up before any call whose errno is read: the lookup itself may
+  // set errno.
+  final _ = _errno;
+  final top = _withNative('/', (p) {
+    final fd = _openat(
+      flags.atCurrentFolder,
+      p,
+      flags.directory | flags.closeOnExec,
+      0,
+    );
+    return fd;
+  });
+  if (top < 0) return null;
+  try {
+    for (var attempt = 0; ; attempt++) {
+      final (:fd, :errno) = _withNative(
+        '..',
+        (p) => _openUnder(top, p, flags.directory | flags.closeOnExec),
+      );
+      if (fd >= 0) {
+        _closeNative(fd);
+        return null;
+      }
+      if (errno == flags.tryAgain && attempt < 8) continue;
+      return errno == flags.leavesTheFolder ? flags : null;
+    }
+  } finally {
+    _closeNative(top);
+  }
+}
+
 /// From each system's headers; null on a system this package does not know.
-final _Flags? _flagsHere = switch (ffi.Abi.current()) {
+final _Flags? _flagsOfThisSystem = switch (ffi.Abi.current()) {
   ffi.Abi.linuxX64 => _linux(directory: 0x10000, noFollow: 0x20000),
   ffi.Abi.linuxArm64 => _linux(directory: 0x4000, noFollow: 0x8000),
   ffi.Abi.macosArm64 || ffi.Abi.macosX64 => (
@@ -620,29 +690,33 @@ final int Function(ffi.Pointer<Utf8>, ffi.Pointer<ffi.Uint8>, int) _readlink =
       int Function(ffi.Pointer<Utf8>, ffi.Pointer<ffi.Uint8>, int)
     >('readlink', isLeaf: true);
 
-/// The descriptor's file type and permission bits, its group, and its
-/// identity.
-({int mode, int group, FileIdentity identity}) _statOf(int descriptor) {
+/// The descriptor's file type and permission bits, its group, its identity,
+/// and how many names it has: none once it is removed.
+({int mode, int group, FileIdentity identity, int links}) _statOf(
+  int descriptor,
+) {
   final buffer = calloc<ffi.Uint8>(256);
   final empty = ''.toNativeUtf8();
   try {
     if (_isLinux) {
       // AT_EMPTY_PATH: the descriptor itself. STATX_TYPE | STATX_MODE |
-      // STATX_GID | STATX_INO, each of which the kernel must say it filled.
-      const wanted = 0x1 | 0x2 | 0x10 | 0x100;
+      // STATX_NLINK | STATX_GID | STATX_INO, each of which the kernel must
+      // say it filled.
+      const wanted = 0x1 | 0x2 | 0x4 | 0x10 | 0x100;
       final result = _statx(descriptor, empty, 0x1000, wanted, buffer);
       final errno = _errnoAfter(result);
       if (result != 0) _throw(errno, 'statx', '');
       final filled = buffer.cast<ffi.Uint32>().value;
       if (filled & wanted != wanted) {
         throw const FileSystemException(
-          'statx left the type, mode, group or inode out',
+          'statx left the type, mode, links, group or inode out',
         );
       }
       final major = (buffer + 136).cast<ffi.Uint32>().value;
       final minor = (buffer + 140).cast<ffi.Uint32>().value;
       return (
         mode: (buffer + 28).cast<ffi.Uint16>().value,
+        links: (buffer + 16).cast<ffi.Uint32>().value,
         group: (buffer + 24).cast<ffi.Uint32>().value,
         identity: (
           device: (major << 32) | minor,
@@ -655,6 +729,7 @@ final int Function(ffi.Pointer<Utf8>, ffi.Pointer<ffi.Uint8>, int) _readlink =
     if (result != 0) _throw(errno, 'fstat', '');
     return (
       mode: (buffer + 4).cast<ffi.Uint16>().value,
+      links: (buffer + 6).cast<ffi.Uint16>().value,
       group: (buffer + 20).cast<ffi.Uint32>().value,
       identity: (
         device: buffer.cast<ffi.Int32>().value,
@@ -707,8 +782,6 @@ void _setGroup(int descriptor, int group) {
   final errno = _errnoAfter(result);
   if (result != 0) _throw(errno, 'chown', '');
 }
-
-void _close(int descriptor) => _closeNative(descriptor);
 
 T _withNative<T>(String text, T Function(ffi.Pointer<Utf8>) use) {
   final native = text.toNativeUtf8();
