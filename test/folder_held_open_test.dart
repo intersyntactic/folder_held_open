@@ -236,6 +236,33 @@ void main() {
       expect(folder.whereBeneath(file), isA<NotBeneath>());
     });
 
+    test('a name removed while a hard link outside keeps the file is '
+        'NotBeneath', () {
+      File('${held.path}/a.txt').writeAsStringSync('x');
+      expect(
+        Process.runSync('ln', [
+          '${held.path}/a.txt',
+          '${base.path}/other/b.txt',
+        ]).exitCode,
+        0,
+      );
+      final file = folder.fileBeneath(RelativePath('a.txt'), forWriting: false);
+      addTearDown(file.close);
+      File('${held.path}/a.txt').deleteSync();
+      expect(folder.whereBeneath(file), isA<NotBeneath>());
+    });
+
+    test('a removed name whose stale path now names another file is '
+        'NotBeneath', () {
+      File('${held.path}/a.txt').writeAsStringSync('x');
+      final file = folder.fileBeneath(RelativePath('a.txt'), forWriting: false);
+      addTearDown(file.close);
+      File('${held.path}/a.txt').deleteSync();
+      // What Linux calls the open now, as a real file.
+      File('${held.path}/a.txt (deleted)').writeAsStringSync('planted');
+      expect(folder.whereBeneath(file), isA<NotBeneath>());
+    });
+
     test('a folder held at / has its files beneath it', () {
       File('${held.path}/a.txt').writeAsStringSync('x');
       final top = OpenFolder.at(Directory('/'));
