@@ -24,6 +24,10 @@ that isn't there, `FileSystemException` with the `OSError` otherwise.
 Runs on Linux x64 and arm64 and on macOS. `kernelCallsKnownHere` is false
 anywhere else, and every call throws `UnsupportedError`.
 
+On Linux the first `OpenFolder.at` in an isolate calls `openat2` to confine
+itself, so a seccomp `SystemCallFilter` that omits `openat2` makes every
+open fail closed, not only the `beneath` calls.
+
 ```dart
 final folder = OpenFolder.at(Directory('/run/fetched/suit-3'));
 try {
