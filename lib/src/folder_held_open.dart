@@ -24,8 +24,8 @@ enum OpenedKind { folder, regularFile, other }
 typedef FileIdentity = ({int device, int inode});
 
 /// Whether this system is one this package knows the kernel calls of.
-/// Whether its kernel really confines is checked by the first
-/// [OpenFolder.at].
+/// Whether its kernel really confines is checked by the first held folder
+/// opened ([OpenFolder.at] or [FolderHeldOpen.passThrough]).
 bool get kernelCallsKnownHere => _flagsHere != null;
 
 /// One name in a folder: never empty, `.` or `..`, and with no `/`, NUL or
@@ -75,7 +75,7 @@ final class NameInFolder {
   String toString() => value;
 }
 
-/// Where an open file really is, seen from an [OpenFolder].
+/// Where an open file really is, seen from a [FolderHeldOpen].
 sealed class WhereBeneath {
   const WhereBeneath();
 }

@@ -24,4 +24,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dart-lang/setup-dart@v1
       - run: dart pub get
+      # The runner is non-root, so the pass-through tests (which skip as root,
+      # since root bypasses the folder mode) run here.
       - run: dart test
+      # The box's shape: a root-owned 0711 parent holding a 2750 child, read
+      # by a created non-root user — the search-only open a root run can't
+      # tell from a readable one. The tool makes the layout as root and runs
+      # the test as the user; PATH is passed so both find dart.
+      - run: sudo env "PATH=$PATH" dart tool/test_on_box_layout.dart

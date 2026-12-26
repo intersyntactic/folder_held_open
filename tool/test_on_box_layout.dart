@@ -6,13 +6,16 @@ import 'dart:io';
 /// root bypasses the folder mode, so the pass-through bug shows only to a
 /// non-root user — this makes one and runs the test as it.
 ///
-/// Run inside a Linux container from the package root, after `dart pub get`:
+/// It resolves (`dart pub get`) and runs the package as that user, so the pub
+/// cache and the `.dart_tool` it writes are ones the user can read; a
+/// root-written cache under `/root` would not be. Run inside a Linux
+/// container from the package root, as root (or under `sudo`):
 ///   dart tool/test_on_box_layout.dart
 void main() {
   if (_uid() != 0) {
     stderr.writeln(
-      'run me as root (e.g. in a Docker container): I make a root-owned 0711 '
-      'folder and a user that reads beneath it',
+      'run me as root (e.g. in a Docker container or under sudo): I make a '
+      'root-owned 0711 folder and a user that reads beneath it',
     );
     exit(2);
   }
@@ -34,13 +37,25 @@ void main() {
   _must('chown', ['root:root', parent.path]);
   _must('chmod', ['0711', parent.path]);
 
+  // Hand the whole package to the user so it can write `.dart_tool` and read
+  // the sources and cache it resolves.
   final project = Directory.current.path;
-  final pubCache = Platform.environment['PUB_CACHE'] ?? '$project/.pcache';
+  _must('chown', ['-R', '$user:$user', project]);
+
+  final env = <String, String>{
+    'PATH': Platform.environment['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+    'HOME': '/home/$user',
+    'PUB_CACHE': '/home/$user/.pub-cache',
+    'BOX_PARENT': parent.path,
+    'BOX_SUIT_NAME': 'suit',
+  };
+  final exports = env.entries
+      .map((e) => "export ${e.key}='${e.value}'")
+      .join('; ');
   final result = Process.runSync('su', [
     user,
     '-c',
-    'cd $project && '
-        'PUB_CACHE=$pubCache BOX_PARENT=${parent.path} BOX_SUIT_NAME=suit '
+    "$exports; cd '$project' && dart pub get && "
         'dart test test/box_layout_test.dart',
   ]);
   stdout.write(result.stdout);
