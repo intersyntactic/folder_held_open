@@ -37,10 +37,15 @@ void main() {
   _must('chown', ['root:root', parent.path]);
   _must('chmod', ['0711', parent.path]);
 
-  // Hand the whole package to the user so it can write `.dart_tool` and read
-  // the sources and cache it resolves.
+  // Run the package from a copy the user owns, under the world-traversable
+  // temp dir: a CI checkout lives under /home/<runner>, which other users
+  // cannot traverse, so the user could not even cd into the checkout itself.
+  final pkg = Directory('${base.path}/pkg')..createSync();
   final project = Directory.current.path;
-  _must('chown', ['-R', '$user:$user', project]);
+  for (final entry in ['pubspec.yaml', 'lib', 'test']) {
+    _must('cp', ['-a', '$project/$entry', '${pkg.path}/']);
+  }
+  _must('chown', ['-R', '$user:$user', pkg.path]);
 
   final env = <String, String>{
     'PATH': Platform.environment['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
@@ -55,7 +60,7 @@ void main() {
   final result = Process.runSync('su', [
     user,
     '-c',
-    "$exports; cd '$project' && dart pub get && "
+    "$exports; cd '${pkg.path}' && dart pub get && "
         'dart test test/box_layout_test.dart',
   ]);
   stdout.write(result.stdout);
