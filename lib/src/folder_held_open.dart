@@ -24,8 +24,8 @@ enum OpenedKind { folder, regularFile, other }
 typedef FileIdentity = ({int device, int inode});
 
 /// Whether this system is one this package knows the kernel calls of.
-/// Whether its kernel really confines is checked by the first
-/// [OpenFolder.at].
+/// Whether its kernel really confines is checked by the first held folder
+/// opened ([OpenFolder.at] or [FolderHeldOpen.passThrough]).
 bool get kernelCallsKnownHere => _flagsHere != null;
 
 /// One name in a folder: never empty, `.` or `..`, and with no `/`, NUL or
@@ -75,7 +75,7 @@ final class NameInFolder {
   String toString() => value;
 }
 
-/// Where an open file really is, seen from an [OpenFolder].
+/// Where an open file really is, seen from a [FolderHeldOpen].
 sealed class WhereBeneath {
   const WhereBeneath();
 }
@@ -102,43 +102,23 @@ final class UnderANameNoPathHolds extends WhereBeneath {
 /// A folder this process holds open. Paths opened from it are resolved by
 /// the kernel, which follows links but refuses any step above the folder, so
 /// no link swapped in between a check and an open can lead out.
-final class OpenFolder {
-  OpenFolder._(int descriptor) : _held = _HeldDescriptor(descriptor);
+///
+/// Opened to pass through only ([FolderHeldOpen.passThrough]) it needs just
+/// search permission on the folder and cannot set the folder's own mode or
+/// group; opened to read ([OpenFolder.at]) it is an [OpenFolder], which can.
+base class FolderHeldOpen {
+  FolderHeldOpen._(int descriptor) : _held = _HeldDescriptor(descriptor);
 
-  /// The folder [folder], following links on the way to it. The first in
-  /// an isolate also checks that the kernel refuses a `..` beneath it: it
-  /// throws [UnsupportedError] when the kernel opens it, since nothing
-  /// beneath would be confined, and a [FileSystemException] when the check
-  /// itself fails another way.
-  factory OpenFolder.at(Directory folder) {
-    final absolute = folder.absolute.path;
-    final fd = _withNative(absolute, (p) {
-      final fd = _openat(
-        _atCurrentFolder,
-        p,
-        _flags.directory | _flags.closeOnExec,
-        0,
-      );
-      final errno = _errnoAfter(fd);
-      return fd >= 0 ? fd : _throw(errno, 'open', absolute);
-    });
-    if (!_confinementSeen) {
-      switch (_stepAbove(fd)) {
-        case _Refused():
-          _confinementSeen = true;
-        case _Opened():
-          _closeNative(fd);
-          throw UnsupportedError(
-            'the kernel opened .. beneath $absolute: nothing opened beneath '
-            'a folder would stay in it',
-          );
-        case _Failed(:final errno):
-          _closeNative(fd);
-          _throw(errno, 'open', '$absolute/..');
-      }
-    }
-    return OpenFolder._(fd);
-  }
+  /// The folder [folder], stepped through but not read: opened by its place
+  /// in the tree (Linux `O_PATH`, macOS `O_SEARCH`), so it needs only search
+  /// permission on the folder, not read — for one like a root-owned `0711`
+  /// mount this process steps through to its own entry but may not list.
+  /// Names resolve and are reached beneath it as from any held folder, but
+  /// the folder's own mode and group cannot be set through it. The first held
+  /// folder opened in an isolate also runs the confinement check
+  /// [OpenFolder.at] describes.
+  factory FolderHeldOpen.passThrough(Directory folder) =>
+      FolderHeldOpen._(_openHeldFolder(folder, _flags.passThrough));
 
   final _HeldDescriptor _held;
 
@@ -288,10 +268,6 @@ final class OpenFolder {
   /// This folder's group.
   int get group => _statOf(_descriptor).group;
 
-  void setMode(int mode) => _setMode(_descriptor, mode);
-
-  void setGroup(int group) => _setGroup(_descriptor, group);
-
   /// Closes the folder; any use of it after, a second close included, is a
   /// [StateError].
   void close() => _held.close();
@@ -321,6 +297,24 @@ final class OpenFolder {
         final errno = _errnoAfter(fd);
         return fd >= 0 ? fd : _throw(errno, 'open', name.value);
       });
+}
+
+/// A folder held open and opened to read, so beside all a [FolderHeldOpen]
+/// does it can set the folder's own mode and group.
+final class OpenFolder extends FolderHeldOpen {
+  OpenFolder._(super.descriptor) : super._();
+
+  /// The folder [folder], following links on the way to it, opened to read.
+  /// The first held folder opened in an isolate also checks that the kernel
+  /// refuses a `..` beneath it: it throws [UnsupportedError] when the kernel
+  /// opens it, since nothing beneath would be confined, and a
+  /// [FileSystemException] when the check itself fails another way.
+  factory OpenFolder.at(Directory folder) =>
+      OpenFolder._(_openHeldFolder(folder, 0));
+
+  void setMode(int mode) => _setMode(_descriptor, mode);
+
+  void setGroup(int group) => _setGroup(_descriptor, group);
 }
 
 /// A file this process holds open.
@@ -440,6 +434,7 @@ typedef _Flags = ({
   int tryAgain,
   int atCurrentFolder,
   int identifyOnly,
+  int passThrough,
 });
 
 _Flags get _flags {
@@ -493,6 +488,41 @@ _StepAbove _stepAbove(int folder) {
   }
 }
 
+/// Opens [folder] held open with [accessFlags] beside `O_DIRECTORY` and
+/// `O_CLOEXEC`: zero reads it, [_Flags.passThrough] steps through it. The
+/// first held folder opened in an isolate also checks the kernel refuses a
+/// `..` beneath it. Returns the descriptor, or throws as the open or the
+/// check failed.
+int _openHeldFolder(Directory folder, int accessFlags) {
+  final absolute = folder.absolute.path;
+  final fd = _withNative(absolute, (p) {
+    final fd = _openat(
+      _atCurrentFolder,
+      p,
+      _flags.directory | _flags.closeOnExec | accessFlags,
+      0,
+    );
+    final errno = _errnoAfter(fd);
+    return fd >= 0 ? fd : _throw(errno, 'open', absolute);
+  });
+  if (!_confinementSeen) {
+    switch (_stepAbove(fd)) {
+      case _Refused():
+        _confinementSeen = true;
+      case _Opened():
+        _closeNative(fd);
+        throw UnsupportedError(
+          'the kernel opened .. beneath $absolute: nothing opened beneath '
+          'a folder would stay in it',
+        );
+      case _Failed(:final errno):
+        _closeNative(fd);
+        _throw(errno, 'open', '$absolute/..');
+    }
+  }
+  return fd;
+}
+
 /// From each system's headers; null on a system this package does not know.
 final _Flags? _flagsHere = switch (ffi.Abi.current()) {
   ffi.Abi.linuxX64 => _linux(directory: 0x10000, noFollow: 0x20000),
@@ -510,6 +540,8 @@ final _Flags? _flagsHere = switch (ffi.Abi.current()) {
     atCurrentFolder: -2,
     // No O_PATH: an open to identify a file needs read permission.
     identifyOnly: 0x4, // O_RDONLY | O_NONBLOCK
+    // O_EXEC; with directory, O_SEARCH: a directory opened to search only.
+    passThrough: 0x40000000,
   ),
   _ => null,
 };
@@ -526,6 +558,7 @@ _Flags _linux({required int directory, required int noFollow}) => (
   tryAgain: 11,
   atCurrentFolder: -100,
   identifyOnly: 0x200000, // O_PATH
+  passThrough: 0x200000, // O_PATH: a handle to the folder's place, search-only
 );
 
 final int _atCurrentFolder = _flags.atCurrentFolder;

@@ -3,9 +3,17 @@
 A folder held open by its descriptor, and files and folders opened, made,
 renamed and removed by name inside it.
 
-- `OpenFolder.at(folder)` opens the folder once. Every call after works on
-  that open folder, so a folder removed and remade under the same path
-  meanwhile is not the one they reach: they fail instead.
+- `OpenFolder.at(folder)` opens the folder once, to read. Every call after
+  works on that open folder, so a folder removed and remade under the same
+  path meanwhile is not the one they reach: they fail instead.
+- `FolderHeldOpen.passThrough(folder)` opens the folder to step through only,
+  by its place in the tree (Linux `O_PATH`, macOS `O_SEARCH`): it needs just
+  search permission on the folder, not read — for one like a root-owned
+  `0711` mount this process passes through to its own entry but may not list.
+  It resolves and reaches names beneath it like any held folder, but cannot
+  set the folder's own mode or group. `OpenFolder` is a `FolderHeldOpen`
+  opened to read, so it adds `setMode` and `setGroup`; `folderHere` and
+  `folderBeneath` return an `OpenFolder`.
 - `folderBeneath` and `fileBeneath` take a `RelativePath` and let the kernel
   resolve it: Linux's `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`,
   Darwin's `O_RESOLVE_BENEATH`. Links are followed while they stay beneath
@@ -24,9 +32,10 @@ that isn't there, `FileSystemException` with the `OSError` otherwise.
 Runs on Linux x64 and arm64 and on macOS. `kernelCallsKnownHere` is false
 anywhere else, and every call throws `UnsupportedError`.
 
-On Linux the first `OpenFolder.at` in an isolate calls `openat2` to confine
-itself, so a seccomp `SystemCallFilter` that omits `openat2` makes every
-open fail closed, not only the `beneath` calls.
+On Linux the first held folder opened in an isolate (by `OpenFolder.at` or
+`FolderHeldOpen.passThrough`) calls `openat2` to confine itself, so a seccomp
+`SystemCallFilter` that omits `openat2` makes every open fail closed, not only
+the `beneath` calls.
 
 ```dart
 final folder = OpenFolder.at(Directory('/run/fetched/suit-3'));
