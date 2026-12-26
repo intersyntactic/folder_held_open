@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- `FolderHeldOpen.passThrough` holds a folder open by its place in the tree
+  (Linux `O_PATH`, macOS `O_SEARCH`), which needs only search permission on
+  the folder, not read — for a folder like a root-owned `0711` mount this
+  process steps through to its own entry but may not list. Names are resolved
+  and reached beneath it as from any held folder, but its own mode and group
+  cannot be set through it. `OpenFolder` is now a `FolderHeldOpen` that was
+  opened to read (`OpenFolder.at`), adding `setMode` and `setGroup`;
+  `folderHere` and `folderBeneath` still return an `OpenFolder`.
+
 ## 0.1.1
 
 - A closed `OpenFile` or `OpenFolder` throws `StateError` on any use, a
